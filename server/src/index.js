@@ -3,6 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import { pool, checkDbConnection } from './config/db.js';
 import { redis, checkRedisConnection } from './config/redis.js';
+import agentRoutes from './routes/agentRoutes.js';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -41,6 +42,26 @@ app.get('/api/health', async (_req, res) => {
   }
 
   res.status(allUp ? 200 : 503).json(payload);
+});
+
+app.use('/api/agents', agentRoutes);
+
+app.use((err, _req, res, _next) => {
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON payload.' });
+  }
+
+  const statusCode = err.statusCode || err.status || 500;
+  if (statusCode >= 500) {
+    console.error('Unhandled server error:', err);
+  }
+
+  const message =
+    statusCode >= 500
+      ? 'Internal server error.'
+      : err.message || 'Request failed.';
+
+  return res.status(statusCode).json({ error: message });
 });
 
 const server = app.listen(PORT, () => {
