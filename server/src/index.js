@@ -4,6 +4,7 @@ import cors from 'cors';
 import { pool, checkDbConnection } from './config/db.js';
 import { redis, checkRedisConnection } from './config/redis.js';
 import agentRoutes from './routes/agentRoutes.js';
+import callRoutes from './routes/callRoutes.js';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -45,6 +46,7 @@ app.get('/api/health', async (_req, res) => {
 });
 
 app.use('/api/agents', agentRoutes);
+app.use('/api/calls', callRoutes);
 
 app.use((err, _req, res, _next) => {
   if (err.type === 'entity.parse.failed') {
