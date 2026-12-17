@@ -1,4 +1,5 @@
 import { pool } from '../config/db.js';
+import { tryRouteForAgent } from './routingService.js';
 
 const VALID_TIERS = ['L1', 'L2'];
 const ALLOWED_MANUAL_STATUSES = ['AVAILABLE', 'OFFLINE'];
@@ -162,5 +163,21 @@ export async function updateAgentStatus(id, newStatus) {
   `;
 
   const { rows } = await pool.query(query, [newStatus, agentId]);
-  return rows[0];
+  const updatedAgent = rows[0];
+
+  if (newStatus === 'AVAILABLE') {
+    const routingResult = await tryRouteForAgent(updatedAgent);
+    if (routingResult.matched) {
+      return {
+        ...routingResult.agent,
+        auto_assigned_call: routingResult.call,
+      };
+    }
+    return {
+      ...updatedAgent,
+      auto_assigned_call: null,
+    };
+  }
+
+  return updatedAgent;
 }

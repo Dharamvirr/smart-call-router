@@ -1,6 +1,7 @@
 import { pool } from '../config/db.js';
 import { AppError } from './agentService.js';
 import { enqueueCall, getCallPosition } from './queueService.js';
+import { tryRouteQueue } from './routingService.js';
 
 const VALID_CALLER_TIERS = ['REGULAR', 'VIP'];
 
@@ -87,7 +88,31 @@ export async function createIncomingCall({
     queuedAt: call.queued_at,
   });
 
-  return { call, queue };
+  const routingResult = await tryRouteQueue(
+    call.required_skill,
+    call.language
+  );
+
+  if (routingResult.matched && routingResult.call.id === call.id) {
+    return {
+      call: routingResult.call,
+      assigned: true,
+      assigned_agent: routingResult.agent,
+    };
+  }
+
+  const currentPosition = routingResult.matched
+    ? await getCallPosition(call.id, call.required_skill, call.language)
+    : queue.position;
+
+  return {
+    call,
+    assigned: false,
+    queue: {
+      ...queue,
+      position: currentPosition,
+    },
+  };
 }
 
 export async function getAllCalls({ status, required_skill, language } = {}) {

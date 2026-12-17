@@ -49,6 +49,21 @@ export async function removeFromQueue(callId, requiredSkill, language) {
   return redis.zrem(queueKey, String(callId));
 }
 
+export async function peekHighestPriorityCall(requiredSkill, language) {
+  const queueKey = buildQueueKey(requiredSkill, language);
+  const entries = await redis.zrange(queueKey, 0, 0, 'WITHSCORES');
+
+  if (!entries || entries.length < 2) {
+    return null;
+  }
+
+  const numericId = Number(entries[0]);
+  return {
+    callId: Number.isNaN(numericId) ? entries[0] : numericId,
+    score: Number(entries[1]),
+  };
+}
+
 export async function getAllQueuesStatus() {
   const queueKeys = await redis.smembers(ACTIVE_QUEUES_KEY);
   queueKeys.sort();
