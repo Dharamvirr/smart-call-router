@@ -1,8 +1,23 @@
 import { pool } from '../config/db.js';
 import { AppError } from './agentService.js';
 import { peekHighestPriorityCall, removeFromQueue } from './queueService.js';
+import { acquireLock, releaseLock } from '../utils/redisLock.js';
 
 const VALID_CALLER_TIERS = ['REGULAR', 'VIP'];
+const LOCK_TTL_MS = 5000;
+const MAX_ROUTING_ATTEMPTS = 5;
+
+const AGENT_COLUMNS = `
+  id, name, email, skills, languages, tier, status,
+  active_calls_count, total_calls_handled, last_call_ended_at,
+  created_at, updated_at
+`;
+
+const CALL_COLUMNS = `
+  id, caller_name, caller_phone, caller_tier, required_skill,
+  language, status, assigned_agent_id, queued_at, ringing_at,
+  connected_at, ended_at, transcript, ai_summary, created_at
+`;
 
 export async function findCandidateAgents({
   requiredSkill,
@@ -30,9 +45,7 @@ export async function findCandidateAgents({
   const preferredTier = callerTier === 'VIP' ? 'L2' : 'L1';
 
   const query = `
-    SELECT id, name, email, skills, languages, tier, status,
-           active_calls_count, total_calls_handled, last_call_ended_at,
-           created_at, updated_at
+    SELECT ${AGENT_COLUMNS}
     FROM agents
     WHERE status = 'AVAILABLE'
       AND $1 = ANY(skills)
@@ -49,72 +62,95 @@ export async function findCandidateAgents({
 }
 
 export async function assignCallToAgent(callId, agentId) {
-  // TODO (Step 2.4): Wrap agent claim inside Redis distributed lock (SET NX)
-  const client = await pool.connect();
+  const agentLockKey = `lock:agent:${agentId}`;
+  const callLockKey = `lock:call:${callId}`;
 
-  let updatedAgent;
-  let updatedCall;
+  let agentLock = { acquired: false, token: null };
+  let callLock = { acquired: false, token: null };
 
   try {
-    await client.query('BEGIN');
+    agentLock = await acquireLock(agentLockKey, LOCK_TTL_MS);
+    if (!agentLock.acquired) {
+      return { acquired: false, reason: 'LOCK_CONTENTION' };
+    }
 
-    const agentResult = await client.query(
-      `
-      UPDATE agents
-      SET status = 'RINGING',
-          active_calls_count = active_calls_count + 1,
-          updated_at = NOW()
-      WHERE id = $1 AND status = 'AVAILABLE'
-      RETURNING id, name, email, skills, languages, tier, status,
-                active_calls_count, total_calls_handled, last_call_ended_at,
-                created_at, updated_at
-      `,
-      [agentId]
+    callLock = await acquireLock(callLockKey, LOCK_TTL_MS);
+    if (!callLock.acquired) {
+      return { acquired: false, reason: 'LOCK_CONTENTION' };
+    }
+
+    const client = await pool.connect();
+    let updatedAgent;
+    let updatedCall;
+
+    try {
+      await client.query('BEGIN');
+
+      const agentResult = await client.query(
+        `
+        UPDATE agents
+        SET status = 'RINGING',
+            active_calls_count = active_calls_count + 1,
+            updated_at = NOW()
+        WHERE id = $1 AND status = 'AVAILABLE'
+        RETURNING ${AGENT_COLUMNS}
+        `,
+        [agentId]
+      );
+
+      if (agentResult.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return { acquired: false, reason: 'STATE_CHANGED' };
+      }
+      updatedAgent = agentResult.rows[0];
+
+      const callResult = await client.query(
+        `
+        UPDATE calls
+        SET status = 'RINGING',
+            assigned_agent_id = $1,
+            ringing_at = NOW()
+        WHERE id = $2 AND status = 'QUEUED'
+        RETURNING ${CALL_COLUMNS}
+        `,
+        [agentId, callId]
+      );
+
+      if (callResult.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return { acquired: false, reason: 'STATE_CHANGED' };
+      }
+      updatedCall = callResult.rows[0];
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    await removeFromQueue(
+      updatedCall.id,
+      updatedCall.required_skill,
+      updatedCall.language
     );
 
-    if (agentResult.rowCount === 0) {
-      throw new AppError('Agent is no longer available.', 409);
-    }
-    updatedAgent = agentResult.rows[0];
-
-    const callResult = await client.query(
-      `
-      UPDATE calls
-      SET status = 'RINGING',
-          assigned_agent_id = $1,
-          ringing_at = NOW()
-      WHERE id = $2 AND status = 'QUEUED'
-      RETURNING id, caller_name, caller_phone, caller_tier, required_skill,
-                language, status, assigned_agent_id, queued_at, ringing_at,
-                connected_at, ended_at, transcript, ai_summary, created_at
-      `,
-      [agentId, callId]
-    );
-
-    if (callResult.rowCount === 0) {
-      throw new AppError('Call is no longer queued.', 409);
-    }
-    updatedCall = callResult.rows[0];
-
-    await client.query('COMMIT');
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
+    return { acquired: true, call: updatedCall, agent: updatedAgent };
   } finally {
-    client.release();
+    await Promise.allSettled([
+      callLock.acquired ? releaseLock(callLockKey, callLock.token) : null,
+      agentLock.acquired ? releaseLock(agentLockKey, agentLock.token) : null,
+    ]);
   }
-
-  await removeFromQueue(
-    updatedCall.id,
-    updatedCall.required_skill,
-    updatedCall.language
-  );
-
-  return { call: updatedCall, agent: updatedAgent };
 }
 
 export async function tryRouteQueue(requiredSkill, language) {
-  while (true) {
+  let attempts = 0;
+
+  while (attempts < MAX_ROUTING_ATTEMPTS) {
+    attempts += 1;
+
     const top = await peekHighestPriorityCall(requiredSkill, language);
     if (!top) {
       return { matched: false, reason: 'QUEUE_EMPTY' };
@@ -122,9 +158,7 @@ export async function tryRouteQueue(requiredSkill, language) {
 
     const { rows } = await pool.query(
       `
-      SELECT id, caller_name, caller_phone, caller_tier, required_skill,
-             language, status, assigned_agent_id, queued_at, ringing_at,
-             connected_at, ended_at, transcript, ai_summary, created_at
+      SELECT ${CALL_COLUMNS}
       FROM calls
       WHERE id = $1
       `,
@@ -147,13 +181,15 @@ export async function tryRouteQueue(requiredSkill, language) {
       return { matched: false, reason: 'NO_AVAILABLE_AGENT' };
     }
 
-    const { call: updatedCall, agent: updatedAgent } = await assignCallToAgent(
-      call.id,
-      candidates[0].id
-    );
-
-    return { matched: true, call: updatedCall, agent: updatedAgent };
+    for (const candidate of candidates) {
+      const outcome = await assignCallToAgent(call.id, candidate.id);
+      if (outcome.acquired) {
+        return { matched: true, call: outcome.call, agent: outcome.agent };
+      }
+    }
   }
+
+  return { matched: false, reason: 'CONTENTION_LIMIT_REACHED' };
 }
 
 export async function tryRouteForAgent(agent) {
@@ -171,7 +207,11 @@ export async function tryRouteForAgent(agent) {
     }
   }
 
-  while (true) {
+  let attempts = 0;
+
+  while (attempts < MAX_ROUTING_ATTEMPTS) {
+    attempts += 1;
+
     const peeked = await Promise.all(
       combinations.map(async ({ skill, language }) => {
         const entry = await peekHighestPriorityCall(skill, language);
@@ -202,11 +242,19 @@ export async function tryRouteForAgent(agent) {
       continue;
     }
 
-    const { call: updatedCall, agent: updatedAgent } = await assignCallToAgent(
-      call.id,
-      agent.id
-    );
+    const outcome = await assignCallToAgent(call.id, agent.id);
+    if (outcome.acquired) {
+      return { matched: true, call: outcome.call, agent: outcome.agent };
+    }
 
-    return { matched: true, call: updatedCall, agent: updatedAgent };
+    const agentCheck = await pool.query(
+      'SELECT status FROM agents WHERE id = $1',
+      [agent.id]
+    );
+    if (agentCheck.rows[0]?.status !== 'AVAILABLE') {
+      return { matched: false };
+    }
   }
+
+  return { matched: false };
 }
