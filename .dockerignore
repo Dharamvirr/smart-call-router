@@ -1,0 +1,15 @@
+client/
+node_modules/
+server/node_modules/
+client/node_modules/
+.env
+.env.*
+server/.env
+server/.env.*
+!server/.env.example
+client/.env
+client/.env.*
+.git/
+.gitignore
+*.log
+server/scripts/

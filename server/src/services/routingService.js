@@ -1,7 +1,21 @@
 import { pool } from '../config/db.js';
+import { redis } from '../config/redis.js';
 import { AppError } from './agentService.js';
-import { peekHighestPriorityCall, removeFromQueue } from './queueService.js';
+import {
+  enqueueCall,
+  getCallPosition,
+  peekHighestPriorityCall,
+  removeFromQueue,
+} from './queueService.js';
+import { getRingTimeoutMs, startRingTimeout } from './ringTimeoutManager.js';
 import { acquireLock, releaseLock } from '../utils/redisLock.js';
+import {
+  emitAgentStatusUpdated,
+  emitCallRingCancelled,
+  emitCallStatusUpdated,
+  emitDashboardMetrics,
+  emitIncomingCallAssigned,
+} from '../socket/socketHandler.js';
 
 const VALID_CALLER_TIERS = ['REGULAR', 'VIP'];
 const LOCK_TTL_MS = 5000;
@@ -16,13 +30,14 @@ const AGENT_COLUMNS = `
 const CALL_COLUMNS = `
   id, caller_name, caller_phone, caller_tier, required_skill,
   language, status, assigned_agent_id, queued_at, ringing_at,
-  connected_at, ended_at, transcript, ai_summary, created_at
+  connected_at, ended_at, transcript, ai_summary, sentiment, action_items, created_at
 `;
 
 export async function findCandidateAgents({
   requiredSkill,
   language,
   callerTier = 'REGULAR',
+  excludeAgentId = null,
 }) {
   if (typeof requiredSkill !== 'string' || requiredSkill.trim().length === 0) {
     throw new AppError(
@@ -44,12 +59,20 @@ export async function findCandidateAgents({
   const lang = language.trim().toUpperCase();
   const preferredTier = callerTier === 'VIP' ? 'L2' : 'L1';
 
+  const params = [skill, lang, preferredTier];
+  let excludeClause = '';
+  if (excludeAgentId !== null && excludeAgentId !== undefined) {
+    params.push(Number(excludeAgentId));
+    excludeClause = `AND id <> $${params.length}`;
+  }
+
   const query = `
     SELECT ${AGENT_COLUMNS}
     FROM agents
     WHERE status = 'AVAILABLE'
       AND $1 = ANY(skills)
       AND $2 = ANY(languages)
+      ${excludeClause}
     ORDER BY
       CASE WHEN tier = $3 THEN 0 ELSE 1 END,
       last_call_ended_at ASC NULLS FIRST,
@@ -57,7 +80,7 @@ export async function findCandidateAgents({
       id ASC
   `;
 
-  const { rows } = await pool.query(query, [skill, lang, preferredTier]);
+  const { rows } = await pool.query(query, params);
   return rows;
 }
 
@@ -136,6 +159,30 @@ export async function assignCallToAgent(callId, agentId) {
       updatedCall.language
     );
 
+    startRingTimeout(updatedCall.id, updatedAgent.id, handleRingTimeout);
+
+    emitIncomingCallAssigned(updatedAgent.id, {
+      callId: updatedCall.id,
+      callerName: updatedCall.caller_name,
+      callerTier: updatedCall.caller_tier,
+      requiredSkill: updatedCall.required_skill,
+      language: updatedCall.language,
+      ringTimeoutMs: getRingTimeoutMs(),
+      assignedAt: updatedCall.ringing_at || new Date().toISOString(),
+    });
+    emitCallStatusUpdated(updatedCall.id, {
+      callId: updatedCall.id,
+      status: updatedCall.status,
+      requiredSkill: updatedCall.required_skill,
+      language: updatedCall.language,
+      callerTier: updatedCall.caller_tier,
+      assignedAgentId: updatedAgent.id,
+      agentName: updatedAgent.name,
+      updatedAt: updatedCall.ringing_at || new Date().toISOString(),
+    });
+    emitAgentStatusUpdated(updatedAgent);
+    void emitDashboardMetrics();
+
     return { acquired: true, call: updatedCall, agent: updatedAgent };
   } finally {
     await Promise.allSettled([
@@ -145,7 +192,11 @@ export async function assignCallToAgent(callId, agentId) {
   }
 }
 
-export async function tryRouteQueue(requiredSkill, language) {
+export async function tryRouteQueue(
+  requiredSkill,
+  language,
+  { excludeAgentId = null } = {}
+) {
   let attempts = 0;
 
   while (attempts < MAX_ROUTING_ATTEMPTS) {
@@ -175,6 +226,7 @@ export async function tryRouteQueue(requiredSkill, language) {
       requiredSkill: call.required_skill,
       language: call.language,
       callerTier: call.caller_tier,
+      excludeAgentId,
     });
 
     if (candidates.length === 0) {
@@ -257,4 +309,106 @@ export async function tryRouteForAgent(agent) {
   }
 
   return { matched: false };
+}
+
+export async function handleRingTimeout(callId, expectedAgentId) {
+  const client = await pool.connect();
+  let timedOutCall;
+  let timedOutAgent = null;
+
+  try {
+    await client.query('BEGIN');
+
+    const callResult = await client.query(
+      `
+      UPDATE calls
+      SET status = 'QUEUED',
+          assigned_agent_id = NULL,
+          ringing_at = NULL
+      WHERE id = $1
+        AND status = 'RINGING'
+        AND assigned_agent_id = $2
+      RETURNING ${CALL_COLUMNS}
+      `,
+      [callId, expectedAgentId]
+    );
+
+    if (callResult.rowCount === 0) {
+      await client.query('ROLLBACK');
+      return { timedOut: false, reason: 'STATE_CHANGED' };
+    }
+
+    timedOutCall = callResult.rows[0];
+
+    const agentResult = await client.query(
+      `
+      UPDATE agents
+      SET status = 'OFFLINE',
+          active_calls_count = GREATEST(active_calls_count - 1, 0),
+          updated_at = NOW()
+      WHERE id = $1
+      RETURNING ${AGENT_COLUMNS}
+      `,
+      [expectedAgentId]
+    );
+    timedOutAgent = agentResult.rows[0] || null;
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  await redis.del(`lock:agent:${expectedAgentId}`);
+
+  await enqueueCall({
+    callId: timedOutCall.id,
+    requiredSkill: timedOutCall.required_skill,
+    language: timedOutCall.language,
+    callerTier: timedOutCall.caller_tier,
+    queuedAt: timedOutCall.queued_at,
+  });
+
+  console.log(
+    `[RING_TIMEOUT] Call ${timedOutCall.id} timed out on Agent ${expectedAgentId}; agent set OFFLINE and call re-queued`
+  );
+
+  emitCallRingCancelled(expectedAgentId, {
+    callId: timedOutCall.id,
+    agentId: expectedAgentId,
+    reason: 'RING_TIMEOUT',
+    cancelledAt: new Date().toISOString(),
+  });
+  if (timedOutAgent) {
+    emitAgentStatusUpdated(timedOutAgent);
+  }
+
+  const rerouteResult = await tryRouteQueue(
+    timedOutCall.required_skill,
+    timedOutCall.language
+  );
+
+  if (!rerouteResult.matched || rerouteResult.call?.id !== timedOutCall.id) {
+    const queuePosition = await getCallPosition(
+      timedOutCall.id,
+      timedOutCall.required_skill,
+      timedOutCall.language
+    );
+    emitCallStatusUpdated(timedOutCall.id, {
+      callId: timedOutCall.id,
+      status: timedOutCall.status,
+      requiredSkill: timedOutCall.required_skill,
+      language: timedOutCall.language,
+      callerTier: timedOutCall.caller_tier,
+      queuePosition,
+      assignedAgentId: null,
+      agentName: null,
+      updatedAt: new Date().toISOString(),
+    });
+    void emitDashboardMetrics();
+  }
+
+  return rerouteResult;
 }

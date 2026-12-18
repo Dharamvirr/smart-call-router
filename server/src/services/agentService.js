@@ -1,5 +1,9 @@
 import { pool } from '../config/db.js';
 import { tryRouteForAgent } from './routingService.js';
+import {
+  emitAgentStatusUpdated,
+  emitDashboardMetrics,
+} from '../socket/socketHandler.js';
 
 const VALID_TIERS = ['L1', 'L2'];
 const ALLOWED_MANUAL_STATUSES = ['AVAILABLE', 'OFFLINE'];
@@ -164,6 +168,9 @@ export async function updateAgentStatus(id, newStatus) {
 
   const { rows } = await pool.query(query, [newStatus, agentId]);
   const updatedAgent = rows[0];
+
+  emitAgentStatusUpdated(updatedAgent);
+  void emitDashboardMetrics();
 
   if (newStatus === 'AVAILABLE') {
     const routingResult = await tryRouteForAgent(updatedAgent);

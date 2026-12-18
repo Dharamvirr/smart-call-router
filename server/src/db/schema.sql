@@ -27,9 +27,36 @@ CREATE TABLE IF NOT EXISTS calls (
   connected_at TIMESTAMPTZ,
   ended_at TIMESTAMPTZ,
   transcript TEXT,
-  ai_summary JSONB,
+  ai_summary TEXT,
+  sentiment VARCHAR(32),
+  action_items JSONB,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcript TEXT;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS ai_summary TEXT;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS sentiment VARCHAR(32);
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS action_items JSONB;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'calls'
+      AND column_name = 'ai_summary'
+      AND data_type <> 'text'
+  ) THEN
+    ALTER TABLE calls
+      ALTER COLUMN ai_summary TYPE TEXT
+      USING CASE
+        WHEN ai_summary IS NULL THEN NULL
+        WHEN jsonb_typeof(ai_summary) = 'string' THEN ai_summary #>> '{}'
+        ELSE ai_summary::text
+      END;
+  END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_agents_status ON agents(status);
 CREATE INDEX IF NOT EXISTS idx_calls_status ON calls(status);
